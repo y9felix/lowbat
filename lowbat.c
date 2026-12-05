@@ -82,25 +82,44 @@ fill(uint32_t *p, int w, int h, int x, int y, int rw, int rh, uint32_t col)
 }
 
 static void
-drawtext(uint32_t *p, int w, int h, int cx, int y, const char *s, int sc, uint32_t col)
+drawglyphrow(uint32_t *p, int w, int h, int x, int y, uint8_t row, int sc, uint32_t col)
 {
-	int c, r, x;
+	int c;
+
+	for (c = 0; c < 5; c++) {
+		if (row & (0x10 >> c))
+			fill(p, w, h, x + c * sc, y, sc, sc, col);
+	}
+}
+
+static void
+drawglyph(uint32_t *p, int w, int h, int x, int y, char ch, int sc, uint32_t col)
+{
+	const uint8_t *rows;
+	int r;
 	size_t i;
 
-	x = cx - ((int)strlen(s) * 6 * sc - sc) / 2;
-	for (; *s; s++, x += 6 * sc) {
-		for (i = 0; i < sizeof(font) / sizeof(*font); i++) {
-			if (font[i].c != *s)
-				continue;
-			for (r = 0; r < 7; r++) {
-				for (c = 0; c < 5; c++) {
-					if (font[i].r[r] & (0x10 >> c))
-						fill(p, w, h, x + c * sc, y + r * sc, sc, sc, col);
-				}
-			}
+	rows = NULL;
+	for (i = 0; i < sizeof(font) / sizeof(*font); i++) {
+		if (font[i].c == ch) {
+			rows = font[i].r;
 			break;
 		}
 	}
+	if (!rows)
+		return;
+	for (r = 0; r < 7; r++)
+		drawglyphrow(p, w, h, x, y + r * sc, rows[r], sc, col);
+}
+
+static void
+drawtext(uint32_t *p, int w, int h, int cx, int y, const char *s, int sc, uint32_t col)
+{
+	int x;
+
+	x = cx - ((int)strlen(s) * 6 * sc - sc) / 2;
+	for (; *s; s++, x += 6 * sc)
+		drawglyph(p, w, h, x, y, *s, sc, col);
 }
 
 static void
@@ -375,17 +394,80 @@ lsclosed(void *d, struct zwlr_layer_surface_v1 *l)
 }
 
 static int
-showpopup(int cap, int istest, int scale, int grabkbd)
+createbuf(struct client *c, int w, int h, int cap, int scale)
 {
-	char b[16];
-	struct client c;
-	struct pollfd pfd;
-	struct wl_display *dpy;
 	struct wl_shm_pool *pool;
-	struct zwlr_layer_surface_v1 *ls;
 	size_t sz;
 	uint32_t *px;
-	int fd, h, ret, w;
+	int fd;
+
+	sz = (size_t)w * (size_t)h * sizeof(*px);
+	if ((fd = memfd_create("lowbat", MFD_CLOEXEC)) < 0)
+		return -1;
+	if (ftruncate(fd, (off_t)sz) < 0)
+		goto close_fd;
+	if ((px = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED)
+		goto close_fd;
+	render(px, w, h, cap, scale);
+	munmap(px, sz);
+	if (!(pool = wl_shm_create_pool(c->shm, fd, (int32_t)sz)))
+		goto close_fd;
+	c->buf = wl_shm_pool_create_buffer(pool, 0, w, h, w * (int)sizeof(*px), WL_SHM_FORMAT_ARGB8888);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	return c->buf ? 0 : -1;
+close_fd:
+	close(fd);
+	return -1;
+}
+
+static int
+popupstep(struct wl_display *dpy, struct client *c, struct pollfd *pfd, int istest)
+{
+	char b[16];
+
+	while (wl_display_prepare_read(dpy) < 0) {
+		if (wl_display_dispatch_pending(dpy) < 0)
+			return -1;
+	}
+	if (wl_display_flush(dpy) < 0 && errno != EAGAIN) {
+		wl_display_cancel_read(dpy);
+		return -1;
+	}
+	if (poll(pfd, 1, POLL_TIMEOUT) > 0) {
+		if (wl_display_read_events(dpy) < 0)
+			return -1;
+	} else {
+		wl_display_cancel_read(dpy);
+	}
+	if (wl_display_dispatch_pending(dpy) < 0)
+		return -1;
+	if (!istest && readsysfs("status", b, sizeof(b)) >= 0 && b[0] != 'D')
+		c->done = 1;
+	return 0;
+}
+
+static int
+popupeventloop(struct wl_display *dpy, struct client *c, int istest)
+{
+	struct pollfd pfd;
+
+	pfd.fd = wl_display_get_fd(dpy);
+	pfd.events = POLLIN;
+	while (!c->done) {
+		if (popupstep(dpy, c, &pfd, istest) < 0)
+			return -1;
+	}
+	return 0;
+}
+
+static int
+showpopup(int cap, int istest, int scale, int grabkbd)
+{
+	struct client c;
+	struct wl_display *dpy;
+	struct zwlr_layer_surface_v1 *ls;
+	int h, ret, w;
 	static const struct zwlr_layer_surface_v1_listener lslistener = {
 		.configure = lscfg,
 		.closed = lsclosed
@@ -400,27 +482,12 @@ showpopup(int cap, int istest, int scale, int grabkbd)
 	ret = -1;
 	w = POPUP_WIDTH * scale;
 	h = POPUP_HEIGHT * scale;
-	sz = (size_t)w * (size_t)h * sizeof(*px);
 	if (!(dpy = wl_display_connect(NULL)))
 		return -1;
 	wl_registry_add_listener(wl_display_get_registry(dpy), &reglistener, &c);
 	if (wl_display_roundtrip(dpy) < 0 || !c.comp || !c.shm || !c.shell)
 		goto disconnect_dpy;
-	if ((fd = memfd_create("lowbat", MFD_CLOEXEC)) < 0)
-		goto disconnect_dpy;
-	if (ftruncate(fd, (off_t)sz) < 0)
-		goto close_fd;
-	if ((px = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED)
-		goto close_fd;
-	render(px, w, h, cap, scale);
-	munmap(px, sz);
-	if (!(pool = wl_shm_create_pool(c.shm, fd, (int32_t)sz)))
-		goto close_fd;
-	c.buf = wl_shm_pool_create_buffer(pool, 0, w, h, w * (int)sizeof(*px), WL_SHM_FORMAT_ARGB8888);
-	wl_shm_pool_destroy(pool);
-	close(fd);
-	fd = -1;
-	if (!c.buf)
+	if (createbuf(&c, w, h, cap, scale) < 0)
 		goto disconnect_dpy;
 	if (!(c.surf = wl_compositor_create_surface(c.comp)))
 		goto destroy_buf;
@@ -432,38 +499,12 @@ showpopup(int cap, int istest, int scale, int grabkbd)
 	if (c.grabkbd)
 		zwlr_layer_surface_v1_set_keyboard_interactivity(ls, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
 	wl_surface_commit(c.surf);
-	pfd.fd = wl_display_get_fd(dpy);
-	pfd.events = POLLIN;
-	while (!c.done) {
-		while (wl_display_prepare_read(dpy) < 0) {
-			if (wl_display_dispatch_pending(dpy) < 0)
-				goto destroy_ls;
-		}
-		if (wl_display_flush(dpy) < 0 && errno != EAGAIN) {
-			wl_display_cancel_read(dpy);
-			goto destroy_ls;
-		}
-		if (poll(&pfd, 1, POLL_TIMEOUT) > 0) {
-			if (wl_display_read_events(dpy) < 0)
-				goto destroy_ls;
-		} else {
-			wl_display_cancel_read(dpy);
-		}
-		if (wl_display_dispatch_pending(dpy) < 0)
-			goto destroy_ls;
-		if (!istest && readsysfs("status", b, sizeof(b)) >= 0 && b[0] != 'D')
-			break;
-	}
-	ret = 0;
-destroy_ls:
+	ret = popupeventloop(dpy, &c, istest);
 	zwlr_layer_surface_v1_destroy(ls);
 destroy_surf:
 	wl_surface_destroy(c.surf);
 destroy_buf:
 	wl_buffer_destroy(c.buf);
-close_fd:
-	if (fd >= 0)
-		close(fd);
 disconnect_dpy:
 	wl_display_disconnect(dpy);
 	return ret;
@@ -476,16 +517,55 @@ usage(void)
 	exit(1);
 }
 
+static int
+parseint(const char *s, long lo, long hi)
+{
+	char *end;
+	long val;
+
+	errno = 0;
+	val = strtol(s, &end, 10);
+	if (!*s || *end || errno || val < lo || val > hi)
+		usage();
+	return (int)val;
+}
+
+static int
+targetlevel(int cap)
+{
+	if (cap <= LEVEL_CRIT)
+		return LEVEL_CRIT;
+	if (cap <= LEVEL_LOW)
+		return LEVEL_LOW;
+	return 0;
+}
+
+static void
+watchbattery(int scale, int grabkbd)
+{
+	int cap, dis, shown, want;
+
+	shown = 101;
+	for (;; sleep((unsigned int)POLL_INTERVAL)) {
+		if (readbattery(&cap, &dis) < 0)
+			continue;
+		if (!dis) {
+			shown = 101;
+			continue;
+		}
+		want = targetlevel(cap);
+		if (want && want < shown && showpopup(cap, 0, scale, grabkbd) >= 0)
+			shown = want;
+	}
+}
+
 int
 main(int argc, char *argv[])
 {
-	char *end;
-	int cap, dis, grabkbd, opt, scale, shown, testpct, want;
-	long val;
+	int grabkbd, opt, scale, testpct;
 
 	grabkbd = DEFAULT_GRAB;
 	scale = DEFAULT_SCALE;
-	shown = 101;
 	testpct = -1;
 	while ((opt = getopt(argc, argv, "hns:t:v")) >= 0) {
 		switch (opt) {
@@ -496,18 +576,10 @@ main(int argc, char *argv[])
 			grabkbd = 0;
 			break;
 		case 's':
-			errno = 0;
-			val = strtol(optarg, &end, 10);
-			if (!*optarg || *end || errno || val < 1 || val > 16)
-				usage();
-			scale = (int)val;
+			scale = parseint(optarg, 1, 16);
 			break;
 		case 't':
-			errno = 0;
-			val = strtol(optarg, &end, 10);
-			if (!*optarg || *end || errno || val < 0 || val > 100)
-				usage();
-			testpct = (int)val;
+			testpct = parseint(optarg, 0, 100);
 			break;
 		case 'v':
 			puts("lowbat-" VERSION);
@@ -520,26 +592,8 @@ main(int argc, char *argv[])
 	argc -= optind;
 	if (argc)
 		usage();
-	if (testpct >= 0) {
-		if (showpopup(testpct, 1, scale, grabkbd) < 0)
-			return 1;
-		return 0;
-	}
-	for (;;) {
-		if (readbattery(&cap, &dis) >= 0) {
-			if (!dis) {
-				shown = 101;
-			} else {
-				if (cap <= LEVEL_CRIT)
-					want = LEVEL_CRIT;
-				else if (cap <= LEVEL_LOW)
-					want = LEVEL_LOW;
-				else
-					want = 0;
-				if (want && want < shown && showpopup(cap, 0, scale, grabkbd) >= 0)
-					shown = want;
-			}
-		}
-		sleep((unsigned int)POLL_INTERVAL);
-	}
+	if (testpct >= 0)
+		return showpopup(testpct, 1, scale, grabkbd) < 0 ? 1 : 0;
+	watchbattery(scale, grabkbd);
+	return 0;
 }
