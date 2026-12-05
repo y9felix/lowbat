@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 
+#include <err.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,58 +17,58 @@
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 
 #ifndef VERSION
-#define VERSION "1.0"
+#define VERSION "1.0.1"
 #endif
 
-struct glyph {
-	char c;
-	uint8_t r[7];
-};
+#define LEVEL_NONE 101
 
 struct client {
 	struct wl_compositor *comp;
 	struct wl_shm *shm;
 	struct zwlr_layer_shell_v1 *shell;
+	struct wl_seat *seat;
+	struct wl_pointer *ptr;
+	struct wl_keyboard *kbd;
 	struct wl_surface *surf;
 	struct wl_buffer *buf;
-	int grabkbd;
+	int grab_kbd;
 	int done;
 };
 
 const struct wl_interface xdg_popup_interface;
 
-static const struct glyph font[] = {
-	{ '0', { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E } },
-	{ '1', { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E } },
-	{ '2', { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F } },
-	{ '3', { 0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E } },
-	{ '4', { 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 } },
-	{ '5', { 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E } },
-	{ '6', { 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E } },
-	{ '7', { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 } },
-	{ '8', { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E } },
-	{ '9', { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C } },
-	{ '%', { 0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13 } },
-	{ 'A', { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 } },
-	{ 'B', { 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E } },
-	{ 'C', { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E } },
-	{ 'E', { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F } },
-	{ 'G', { 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F } },
-	{ 'H', { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 } },
-	{ 'I', { 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E } },
-	{ 'L', { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F } },
-	{ 'N', { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 } },
-	{ 'O', { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E } },
-	{ 'P', { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 } },
-	{ 'R', { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 } },
-	{ 'T', { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 } },
-	{ 'U', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E } },
-	{ 'W', { 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11 } },
-	{ 'Y', { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 } }
+static const uint8_t glyphs[128][7] = {
+	['0'] = { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E },
+	['1'] = { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },
+	['2'] = { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F },
+	['3'] = { 0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E },
+	['4'] = { 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 },
+	['5'] = { 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E },
+	['6'] = { 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E },
+	['7'] = { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 },
+	['8'] = { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E },
+	['9'] = { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C },
+	['%'] = { 0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13 },
+	['A'] = { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 },
+	['B'] = { 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E },
+	['C'] = { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E },
+	['E'] = { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F },
+	['G'] = { 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F },
+	['H'] = { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 },
+	['I'] = { 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E },
+	['L'] = { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F },
+	['N'] = { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 },
+	['O'] = { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E },
+	['P'] = { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 },
+	['R'] = { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 },
+	['T'] = { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 },
+	['U'] = { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E },
+	['W'] = { 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11 },
+	['Y'] = { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 }
 };
 
 static void
-fill(uint32_t *p, int w, int h, int x, int y, int rw, int rh, uint32_t col)
+fill_rect(uint32_t *px, int w, int h, int x, int y, int rw, int rh, uint32_t col)
 {
 	int i, j;
 	int x0, x1, y0, y1;
@@ -77,53 +79,39 @@ fill(uint32_t *p, int w, int h, int x, int y, int rw, int rh, uint32_t col)
 	y1 = y + rh > h ? h : y + rh;
 	for (j = y0; j < y1; j++) {
 		for (i = x0; i < x1; i++)
-			p[j * w + i] = col;
+			px[j * w + i] = col;
 	}
 }
 
 static void
-drawglyphrow(uint32_t *p, int w, int h, int x, int y, uint8_t row, int sc, uint32_t col)
+draw_glyph(uint32_t *px, int w, int h, int x, int y, int sc, uint32_t col, const uint8_t *rows)
 {
-	int c;
+	int c, i, r;
 
-	for (c = 0; c < 5; c++) {
-		if (row & (0x10 >> c))
-			fill(p, w, h, x + c * sc, y, sc, sc, col);
+	for (i = 0; i < 35; i++) {
+		r = i / 5;
+		c = i % 5;
+		if (rows[r] & (0x10 >> c))
+			fill_rect(px, w, h, x + c * sc, y + r * sc, sc, sc, col);
 	}
 }
 
 static void
-drawglyph(uint32_t *p, int w, int h, int x, int y, char ch, int sc, uint32_t col)
+draw_text(uint32_t *px, int w, int h, int cx, int y, const char *s, int sc, uint32_t col)
 {
-	const uint8_t *rows;
-	int r;
-	size_t i;
-
-	rows = NULL;
-	for (i = 0; i < sizeof(font) / sizeof(*font); i++) {
-		if (font[i].c == ch) {
-			rows = font[i].r;
-			break;
-		}
-	}
-	if (!rows)
-		return;
-	for (r = 0; r < 7; r++)
-		drawglyphrow(p, w, h, x, y + r * sc, rows[r], sc, col);
-}
-
-static void
-drawtext(uint32_t *p, int w, int h, int cx, int y, const char *s, int sc, uint32_t col)
-{
+	unsigned int ch;
 	int x;
 
 	x = cx - ((int)strlen(s) * 6 * sc - sc) / 2;
-	for (; *s; s++, x += 6 * sc)
-		drawglyph(p, w, h, x, y, *s, sc, col);
+	for (; *s != '\0'; s++, x += 6 * sc) {
+		ch = (unsigned char)*s;
+		if (ch < sizeof(glyphs) / sizeof(*glyphs))
+			draw_glyph(px, w, h, x, y, sc, col, glyphs[ch]);
+	}
 }
 
 static void
-render(uint32_t *p, int w, int h, int cap, int scale)
+render_popup(uint32_t *px, int w, int h, int cap, int scale)
 {
 	char pct[16];
 	int b, cx;
@@ -132,108 +120,109 @@ render(uint32_t *p, int w, int h, int cap, int scale)
 	b = BORDER_WIDTH * scale;
 	cx = w / 2;
 	col = cap <= LEVEL_CRIT ? COLOR_CRIT_ACCENT : COLOR_LOW_ACCENT;
-	fill(p, w, h, 0, 0, w, h, col);
-	fill(p, w, h, b, b, w - 2 * b, h - 2 * b, COLOR_BG);
-	drawtext(p, w, h, cx, Y_TITLE * scale, cap <= LEVEL_CRIT ? MSG_CRITICAL : MSG_LOW, SCALE_TITLE * scale, COLOR_TEXT);
+	fill_rect(px, w, h, 0, 0, w, h, col);
+	fill_rect(px, w, h, b, b, w - 2 * b, h - 2 * b, COLOR_BG);
+	draw_text(px, w, h, cx, Y_TITLE * scale, cap <= LEVEL_CRIT ? MSG_CRITICAL : MSG_LOW, SCALE_TITLE * scale, COLOR_TEXT);
 	snprintf(pct, sizeof(pct), "%d%%", cap);
-	drawtext(p, w, h, cx, Y_PERCENT * scale, pct, SCALE_PERCENT * scale, col);
-	drawtext(p, w, h, cx, Y_ACTION * scale, MSG_ACTION, SCALE_ACTION * scale, COLOR_TEXT);
+	draw_text(px, w, h, cx, Y_PERCENT * scale, pct, SCALE_PERCENT * scale, col);
+	draw_text(px, w, h, cx, Y_ACTION * scale, MSG_ACTION, SCALE_ACTION * scale, COLOR_TEXT);
 }
 
 static int
-readsysfs(const char *sub, char *b, size_t sz)
+read_sysfs(const char *sub, char *buf, size_t sz)
 {
-	char p[80];
+	char path[PATH_MAX];
 	int fd;
 	ssize_t n;
 
-	if (snprintf(p, sizeof(p), "%s/%s", BAT_PATH, sub) >= (int)sizeof(p))
+	if (sz == 0 || snprintf(path, sizeof(path), "%s/%s", BAT_PATH, sub) >= (int)sizeof(path))
 		return -1;
-	if ((fd = open(p, O_RDONLY | O_CLOEXEC)) < 0)
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
 		return -1;
-	while ((n = read(fd, b, sz - 1)) < 0 && errno == EINTR)
+	while ((n = read(fd, buf, sz - 1)) < 0 && errno == EINTR)
 		continue;
 	close(fd);
 	if (n <= 0)
 		return -1;
-	while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r'))
+	while (n > 0 && buf[n - 1] == '\n')
 		n--;
-	b[n] = '\0';
+	buf[n] = '\0';
 	return 0;
 }
 
 static int
-readbattery(int *cap, int *dis)
+read_battery(int *cap, int *dis)
 {
-	char b[16];
+	char buf[16];
 	char *end;
 	long val;
 
-	if (readsysfs("status", b, sizeof(b)) < 0)
+	if (read_sysfs("status", buf, sizeof(buf)) < 0)
 		return -1;
-	*dis = b[0] == 'D';
+	*dis = strcmp(buf, "Discharging") == 0;
 	if (!*dis) {
 		*cap = -1;
 		return 0;
 	}
-	if (readsysfs("capacity", b, sizeof(b)) < 0)
+	if (read_sysfs("capacity", buf, sizeof(buf)) < 0)
 		return -1;
 	errno = 0;
-	val = strtol(b, &end, 10);
-	if (end == b || *end || errno || val < 0 || val > 100)
+	val = strtol(buf, &end, 10);
+	if (end == buf || *end != '\0' || errno != 0 || val < 0 || val > 100)
 		return -1;
 	*cap = (int)val;
 	return 0;
 }
 
 static void
-kbmap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t sz)
+kb_keymap(void *data, struct wl_keyboard *kbd, uint32_t fmt, int32_t fd, uint32_t sz)
 {
-	(void)d;
-	(void)k;
-	(void)f;
+	(void)data;
+	(void)kbd;
+	(void)fmt;
 	(void)sz;
 	close(fd);
 }
 
 static void
-kbenter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys)
+kb_enter(void *data, struct wl_keyboard *kbd, uint32_t serial, struct wl_surface *surf, struct wl_array *keys)
 {
-	(void)d;
-	(void)k;
-	(void)s;
-	(void)sf;
+	(void)data;
+	(void)kbd;
+	(void)serial;
+	(void)surf;
 	(void)keys;
 }
 
 static void
-kbleave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf)
+kb_leave(void *data, struct wl_keyboard *kbd, uint32_t serial, struct wl_surface *surf)
 {
-	(void)d;
-	(void)k;
-	(void)s;
-	(void)sf;
+	(void)data;
+	(void)kbd;
+	(void)serial;
+	(void)surf;
 }
 
 static void
-kbkey(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st)
+kb_key(void *data, struct wl_keyboard *kbd, uint32_t serial, uint32_t time, uint32_t key, uint32_t state)
 {
-	struct client *c = d;
+	struct client *c;
 
-	(void)k;
-	(void)s;
-	(void)t;
+	(void)kbd;
+	(void)serial;
+	(void)time;
 	(void)key;
-	if (st)
+	c = data;
+	if (state)
 		c->done = 1;
 }
 
 static void
-kbmodifiers(void *d, struct wl_keyboard *k, uint32_t s, uint32_t dep, uint32_t lat, uint32_t lck, uint32_t grp)
+kb_modifiers(void *data, struct wl_keyboard *kbd, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t lck, uint32_t grp)
 {
-	(void)d;
-	(void)k;
-	(void)s;
+	(void)data;
+	(void)kbd;
+	(void)serial;
 	(void)dep;
 	(void)lat;
 	(void)lck;
@@ -241,190 +230,206 @@ kbmodifiers(void *d, struct wl_keyboard *k, uint32_t s, uint32_t dep, uint32_t l
 }
 
 static void
-kbrepeatinfo(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay)
+ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial, struct wl_surface *surf, wl_fixed_t sx, wl_fixed_t sy)
 {
-	(void)d;
-	(void)k;
-	(void)rate;
-	(void)delay;
-}
-
-static void
-ptrenter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t sx, wl_fixed_t sy)
-{
-	(void)d;
-	(void)p;
-	(void)s;
-	(void)sf;
+	(void)data;
+	(void)ptr;
+	(void)serial;
+	(void)surf;
 	(void)sx;
 	(void)sy;
 }
 
 static void
-ptrleave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf)
+ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial, struct wl_surface *surf)
 {
-	(void)d;
-	(void)p;
-	(void)s;
-	(void)sf;
+	(void)data;
+	(void)ptr;
+	(void)serial;
+	(void)surf;
 }
 
 static void
-ptrmotion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t sx, wl_fixed_t sy)
+ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time, wl_fixed_t sx, wl_fixed_t sy)
 {
-	(void)d;
-	(void)p;
-	(void)t;
+	(void)data;
+	(void)ptr;
+	(void)time;
 	(void)sx;
 	(void)sy;
 }
 
 static void
-ptrbtn(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st)
+ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint32_t time, uint32_t btn, uint32_t state)
 {
-	struct client *c = d;
+	struct client *c;
 
-	(void)p;
-	(void)s;
-	(void)t;
-	(void)b;
-	if (st)
+	(void)ptr;
+	(void)serial;
+	(void)time;
+	(void)btn;
+	c = data;
+	if (state)
 		c->done = 1;
 }
 
 static void
-ptraxis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v)
+ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis, wl_fixed_t val)
 {
-	(void)d;
-	(void)p;
-	(void)t;
-	(void)a;
-	(void)v;
+	(void)data;
+	(void)ptr;
+	(void)time;
+	(void)axis;
+	(void)val;
 }
 
 static void
-ptrframe(void *d, struct wl_pointer *p)
+seat_caps(void *data, struct wl_seat *seat, uint32_t caps)
 {
-	(void)d;
-	(void)p;
-}
-
-static void
-seatcaps(void *d, struct wl_seat *s, uint32_t caps)
-{
-	struct client *c = d;
-	static const struct wl_pointer_listener ptrlistener = {
-		.enter = ptrenter,
-		.leave = ptrleave,
-		.motion = ptrmotion,
-		.button = ptrbtn,
-		.axis = ptraxis,
-		.frame = ptrframe
+	struct client *c;
+	static const struct wl_pointer_listener ptr_listener = {
+		.enter = ptr_enter,
+		.leave = ptr_leave,
+		.motion = ptr_motion,
+		.button = ptr_button,
+		.axis = ptr_axis
 	};
-	static const struct wl_keyboard_listener kblistener = {
-		.keymap = kbmap,
-		.enter = kbenter,
-		.leave = kbleave,
-		.key = kbkey,
-		.modifiers = kbmodifiers,
-		.repeat_info = kbrepeatinfo
+	static const struct wl_keyboard_listener kb_listener = {
+		.keymap = kb_keymap,
+		.enter = kb_enter,
+		.leave = kb_leave,
+		.key = kb_key,
+		.modifiers = kb_modifiers
 	};
 
-	if (caps & WL_SEAT_CAPABILITY_POINTER)
-		wl_pointer_add_listener(wl_seat_get_pointer(s), &ptrlistener, c);
-	if (c->grabkbd && (caps & WL_SEAT_CAPABILITY_KEYBOARD))
-		wl_keyboard_add_listener(wl_seat_get_keyboard(s), &kblistener, c);
+	c = data;
+	if ((caps & WL_SEAT_CAPABILITY_POINTER) && !c->ptr) {
+		if ((c->ptr = wl_seat_get_pointer(seat)))
+			wl_pointer_add_listener(c->ptr, &ptr_listener, c);
+	} else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && c->ptr) {
+		wl_pointer_destroy(c->ptr);
+		c->ptr = NULL;
+	}
+	if (!c->grab_kbd)
+		return;
+	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !c->kbd) {
+		if ((c->kbd = wl_seat_get_keyboard(seat)))
+			wl_keyboard_add_listener(c->kbd, &kb_listener, c);
+	} else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && c->kbd) {
+		wl_keyboard_destroy(c->kbd);
+		c->kbd = NULL;
+	}
 }
 
 static void
-seatname(void *d, struct wl_seat *s, const char *name)
+seat_name(void *data, struct wl_seat *seat, const char *name)
 {
-	(void)d;
-	(void)s;
+	(void)data;
+	(void)seat;
 	(void)name;
 }
 
 static void
-regglob(void *d, struct wl_registry *r, uint32_t n, const char *i, uint32_t v)
+reg_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver)
 {
-	struct client *c = d;
-	static const struct wl_seat_listener seatlistener = {
-		.capabilities = seatcaps,
-		.name = seatname
+	struct client *c;
+	static const struct wl_seat_listener seat_listener = {
+		.capabilities = seat_caps,
+		.name = seat_name
 	};
 
-	(void)v;
-	if (!strcmp(i, wl_compositor_interface.name))
-		c->comp = wl_registry_bind(r, n, &wl_compositor_interface, 1);
-	else if (!strcmp(i, wl_shm_interface.name))
-		c->shm = wl_registry_bind(r, n, &wl_shm_interface, 1);
-	else if (!strcmp(i, zwlr_layer_shell_v1_interface.name))
-		c->shell = wl_registry_bind(r, n, &zwlr_layer_shell_v1_interface, 1);
-	else if (!strcmp(i, wl_seat_interface.name))
-		wl_seat_add_listener(wl_registry_bind(r, n, &wl_seat_interface, 1), &seatlistener, c);
+	(void)ver;
+	c = data;
+	if (strcmp(iface, wl_compositor_interface.name) == 0) {
+		c->comp = wl_registry_bind(reg, name, &wl_compositor_interface, 1);
+	} else if (strcmp(iface, wl_shm_interface.name) == 0) {
+		c->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
+	} else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+		c->shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1);
+	} else if (strcmp(iface, wl_seat_interface.name) == 0 && !c->seat) {
+		if ((c->seat = wl_registry_bind(reg, name, &wl_seat_interface, 1)))
+			wl_seat_add_listener(c->seat, &seat_listener, c);
+	}
 }
 
 static void
-regremove(void *d, struct wl_registry *r, uint32_t n)
+reg_remove(void *data, struct wl_registry *reg, uint32_t name)
 {
-	(void)d;
-	(void)r;
-	(void)n;
+	(void)data;
+	(void)reg;
+	(void)name;
 }
 
 static void
-lscfg(void *d, struct zwlr_layer_surface_v1 *l, uint32_t s, uint32_t w, uint32_t h)
+ls_configure(void *data, struct zwlr_layer_surface_v1 *ls, uint32_t serial, uint32_t w, uint32_t h)
 {
-	struct client *c = d;
+	struct client *c;
 
 	(void)w;
 	(void)h;
-	zwlr_layer_surface_v1_ack_configure(l, s);
+	c = data;
+	zwlr_layer_surface_v1_ack_configure(ls, serial);
 	wl_surface_attach(c->surf, c->buf, 0, 0);
 	wl_surface_commit(c->surf);
 }
 
 static void
-lsclosed(void *d, struct zwlr_layer_surface_v1 *l)
+ls_closed(void *data, struct zwlr_layer_surface_v1 *ls)
 {
-	struct client *c = d;
+	struct client *c;
 
-	(void)l;
+	(void)ls;
+	c = data;
 	c->done = 1;
 }
 
-static int
-createbuf(struct client *c, int w, int h, int cap, int scale)
+static struct wl_buffer *
+create_buffer(struct wl_shm *shm, int cap, int scale)
 {
 	struct wl_shm_pool *pool;
+	struct wl_buffer *buf;
 	size_t sz;
 	uint32_t *px;
-	int fd;
+	int fd, h, w;
 
+	w = POPUP_WIDTH * scale;
+	h = POPUP_HEIGHT * scale;
+	if (w <= 0 || h <= 0 || (size_t)w > (size_t)INT32_MAX / (size_t)h / sizeof(*px)) {
+		warnx("popup dimensions overflow");
+		return NULL;
+	}
 	sz = (size_t)w * (size_t)h * sizeof(*px);
-	if ((fd = memfd_create("lowbat", MFD_CLOEXEC)) < 0)
-		return -1;
-	if (ftruncate(fd, (off_t)sz) < 0)
+	if ((fd = memfd_create("lowbat", MFD_CLOEXEC)) < 0) {
+		warn("memfd_create");
+		return NULL;
+	}
+	buf = NULL;
+	if (ftruncate(fd, (off_t)sz) < 0) {
+		warn("ftruncate");
 		goto close_fd;
-	if ((px = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED)
+	}
+	if ((px = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED) {
+		warn("mmap");
 		goto close_fd;
-	render(px, w, h, cap, scale);
+	}
+	render_popup(px, w, h, cap, scale);
 	munmap(px, sz);
-	if (!(pool = wl_shm_create_pool(c->shm, fd, (int32_t)sz)))
+	if (!(pool = wl_shm_create_pool(shm, fd, (int32_t)sz))) {
+		warnx("wl_shm_create_pool failed");
 		goto close_fd;
-	c->buf = wl_shm_pool_create_buffer(pool, 0, w, h, w * (int)sizeof(*px), WL_SHM_FORMAT_ARGB8888);
+	}
+	if (!(buf = wl_shm_pool_create_buffer(pool, 0, w, h, w * (int)sizeof(*px), WL_SHM_FORMAT_ARGB8888)))
+		warnx("wl_shm_pool_create_buffer failed");
 	wl_shm_pool_destroy(pool);
-	close(fd);
-	return c->buf ? 0 : -1;
 close_fd:
 	close(fd);
-	return -1;
+	return buf;
 }
 
 static int
-popupstep(struct wl_display *dpy, struct client *c, struct pollfd *pfd, int istest)
+dispatch_display(struct wl_display *dpy)
 {
-	char b[16];
+	struct pollfd pfd;
 
 	while (wl_display_prepare_read(dpy) < 0) {
 		if (wl_display_dispatch_pending(dpy) < 0)
@@ -434,7 +439,9 @@ popupstep(struct wl_display *dpy, struct client *c, struct pollfd *pfd, int iste
 		wl_display_cancel_read(dpy);
 		return -1;
 	}
-	if (poll(pfd, 1, POLL_TIMEOUT) > 0) {
+	pfd.fd = wl_display_get_fd(dpy);
+	pfd.events = POLLIN;
+	if (poll(&pfd, 1, POLL_TIMEOUT) > 0) {
 		if (wl_display_read_events(dpy) < 0)
 			return -1;
 	} else {
@@ -442,70 +449,104 @@ popupstep(struct wl_display *dpy, struct client *c, struct pollfd *pfd, int iste
 	}
 	if (wl_display_dispatch_pending(dpy) < 0)
 		return -1;
-	if (!istest && readsysfs("status", b, sizeof(b)) >= 0 && b[0] != 'D')
-		c->done = 1;
 	return 0;
 }
 
-static int
-popupeventloop(struct wl_display *dpy, struct client *c, int istest)
+static void
+destroy_globals(struct client *c, struct wl_registry *reg)
 {
-	struct pollfd pfd;
+	if (c->kbd)
+		wl_keyboard_destroy(c->kbd);
+	if (c->ptr)
+		wl_pointer_destroy(c->ptr);
+	if (c->seat)
+		wl_seat_destroy(c->seat);
+	if (c->shell)
+		wl_proxy_destroy((struct wl_proxy *)c->shell);
+	if (c->shm)
+		wl_shm_destroy(c->shm);
+	if (c->comp)
+		wl_compositor_destroy(c->comp);
+	wl_registry_destroy(reg);
+}
 
-	pfd.fd = wl_display_get_fd(dpy);
-	pfd.events = POLLIN;
-	while (!c->done) {
-		if (popupstep(dpy, c, &pfd, istest) < 0)
-			return -1;
+static int
+init_display(struct client *c, struct wl_display **dpy_out, struct wl_registry **reg_out)
+{
+	struct wl_display *dpy;
+	struct wl_registry *reg;
+	static const struct wl_registry_listener reg_listener = {
+		.global = reg_global,
+		.global_remove = reg_remove
+	};
+
+	if (!(dpy = wl_display_connect(NULL))) {
+		warnx("wl_display_connect failed");
+		return -1;
 	}
+	if (!(reg = wl_display_get_registry(dpy))) {
+		warnx("wl_display_get_registry failed");
+		wl_display_disconnect(dpy);
+		return -1;
+	}
+	wl_registry_add_listener(reg, &reg_listener, c);
+	if (wl_display_roundtrip(dpy) < 0 || !c->comp || !c->shm || !c->shell) {
+		warnx("missing required wayland globals");
+		destroy_globals(c, reg);
+		wl_display_disconnect(dpy);
+		return -1;
+	}
+	*dpy_out = dpy;
+	*reg_out = reg;
 	return 0;
 }
 
 static int
-showpopup(int cap, int istest, int scale, int grabkbd)
+show_popup(int cap, int is_test, int scale, int grab_kbd)
 {
+	char buf[16];
 	struct client c;
 	struct wl_display *dpy;
+	struct wl_registry *reg;
 	struct zwlr_layer_surface_v1 *ls;
-	int h, ret, w;
-	static const struct zwlr_layer_surface_v1_listener lslistener = {
-		.configure = lscfg,
-		.closed = lsclosed
-	};
-	static const struct wl_registry_listener reglistener = {
-		.global = regglob,
-		.global_remove = regremove
+	int ret;
+	static const struct zwlr_layer_surface_v1_listener ls_listener = {
+		.configure = ls_configure,
+		.closed = ls_closed
 	};
 
 	memset(&c, 0, sizeof(c));
-	c.grabkbd = grabkbd;
-	ret = -1;
-	w = POPUP_WIDTH * scale;
-	h = POPUP_HEIGHT * scale;
-	if (!(dpy = wl_display_connect(NULL)))
+	c.grab_kbd = grab_kbd;
+	if (init_display(&c, &dpy, &reg) < 0)
 		return -1;
-	wl_registry_add_listener(wl_display_get_registry(dpy), &reglistener, &c);
-	if (wl_display_roundtrip(dpy) < 0 || !c.comp || !c.shm || !c.shell)
-		goto disconnect_dpy;
-	if (createbuf(&c, w, h, cap, scale) < 0)
-		goto disconnect_dpy;
+	ret = -1;
+	if (!(c.buf = create_buffer(c.shm, cap, scale)))
+		goto destroy_globals;
 	if (!(c.surf = wl_compositor_create_surface(c.comp)))
 		goto destroy_buf;
 	if (!(ls = zwlr_layer_shell_v1_get_layer_surface(c.shell, c.surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "lowbat")))
 		goto destroy_surf;
-	zwlr_layer_surface_v1_add_listener(ls, &lslistener, &c);
-	zwlr_layer_surface_v1_set_size(ls, (uint32_t)w, (uint32_t)h);
+	zwlr_layer_surface_v1_add_listener(ls, &ls_listener, &c);
+	zwlr_layer_surface_v1_set_size(ls, (uint32_t)(POPUP_WIDTH * scale), (uint32_t)(POPUP_HEIGHT * scale));
 	zwlr_layer_surface_v1_set_exclusive_zone(ls, -1);
-	if (c.grabkbd)
+	if (c.grab_kbd)
 		zwlr_layer_surface_v1_set_keyboard_interactivity(ls, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
 	wl_surface_commit(c.surf);
-	ret = popupeventloop(dpy, &c, istest);
+	while (!c.done) {
+		if (dispatch_display(dpy) < 0)
+			goto destroy_ls;
+		if (!is_test && read_sysfs("status", buf, sizeof(buf)) == 0 && strcmp(buf, "Discharging") != 0)
+			break;
+	}
+	ret = 0;
+destroy_ls:
 	zwlr_layer_surface_v1_destroy(ls);
 destroy_surf:
 	wl_surface_destroy(c.surf);
 destroy_buf:
 	wl_buffer_destroy(c.buf);
-disconnect_dpy:
+destroy_globals:
+	destroy_globals(&c, reg);
 	wl_display_disconnect(dpy);
 	return ret;
 }
@@ -518,68 +559,76 @@ usage(void)
 }
 
 static int
-parseint(const char *s, long lo, long hi)
+parse_int(const char *s, int min, int max)
 {
 	char *end;
 	long val;
 
 	errno = 0;
 	val = strtol(s, &end, 10);
-	if (!*s || *end || errno || val < lo || val > hi)
+	if (*s == '\0' || *end != '\0' || errno != 0 || val < min || val > max)
 		usage();
 	return (int)val;
 }
 
 static int
-targetlevel(int cap)
+alert_level(int cap)
 {
 	if (cap <= LEVEL_CRIT)
 		return LEVEL_CRIT;
 	if (cap <= LEVEL_LOW)
 		return LEVEL_LOW;
-	return 0;
+	return LEVEL_NONE;
+}
+
+static int
+check_battery(int shown, int scale, int grab_kbd)
+{
+	int cap, dis, want;
+
+	if (read_battery(&cap, &dis) < 0)
+		return shown;
+	if (!dis)
+		return LEVEL_NONE;
+	want = alert_level(cap);
+	if (want < shown && show_popup(cap, 0, scale, grab_kbd) == 0)
+		return want;
+	return shown;
 }
 
 static void
-watchbattery(int scale, int grabkbd)
+watch_battery(int scale, int grab_kbd)
 {
-	int cap, dis, shown, want;
+	int shown;
 
-	shown = 101;
-	for (;; sleep((unsigned int)POLL_INTERVAL)) {
-		if (readbattery(&cap, &dis) < 0)
-			continue;
-		if (!dis) {
-			shown = 101;
-			continue;
-		}
-		want = targetlevel(cap);
-		if (want && want < shown && showpopup(cap, 0, scale, grabkbd) >= 0)
-			shown = want;
+	shown = LEVEL_NONE;
+	for (;;) {
+		shown = check_battery(shown, scale, grab_kbd);
+		sleep((unsigned int)POLL_INTERVAL);
 	}
 }
 
 int
 main(int argc, char *argv[])
 {
-	int grabkbd, opt, scale, testpct;
+	int grab_kbd, opt, scale, test_pct;
 
-	grabkbd = DEFAULT_GRAB;
+	grab_kbd = DEFAULT_GRAB;
 	scale = DEFAULT_SCALE;
-	testpct = -1;
+	test_pct = -1;
 	while ((opt = getopt(argc, argv, "hns:t:v")) >= 0) {
 		switch (opt) {
 		case 'h':
 			usage();
 			break;
 		case 'n':
-			grabkbd = 0;
+			grab_kbd = 0;
 			break;
 		case 's':
-			scale = parseint(optarg, 1, 16);
+			scale = parse_int(optarg, 1, 16);
 			break;
 		case 't':
-			testpct = parseint(optarg, 0, 100);
+			test_pct = parse_int(optarg, 0, 100);
 			break;
 		case 'v':
 			puts("lowbat-" VERSION);
@@ -589,11 +638,10 @@ main(int argc, char *argv[])
 			break;
 		}
 	}
-	argc -= optind;
-	if (argc)
+	if (optind != argc)
 		usage();
-	if (testpct >= 0)
-		return showpopup(testpct, 1, scale, grabkbd) < 0 ? 1 : 0;
-	watchbattery(scale, grabkbd);
+	if (test_pct >= 0)
+		return show_popup(test_pct, 1, scale, grab_kbd) < 0 ? 1 : 0;
+	watch_battery(scale, grab_kbd);
 	return 0;
 }
